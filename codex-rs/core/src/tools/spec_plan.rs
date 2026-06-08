@@ -26,6 +26,7 @@ use crate::tools::handlers::ViewImageHandler;
 use crate::tools::handlers::WriteStdinHandler;
 use crate::tools::handlers::agent_jobs::ReportAgentJobResultHandler;
 use crate::tools::handlers::agent_jobs::SpawnAgentsOnCsvHandler;
+use crate::tools::handlers::agent_mail::AgentMailTool;
 use crate::tools::handlers::extension_tools::ExtensionToolAdapter;
 use crate::tools::handlers::multi_agents::CloseAgentHandler;
 use crate::tools::handlers::multi_agents::ResumeAgentHandler;
@@ -749,6 +750,8 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mu
                 multi_agent_v2_handler(ListAgentsHandlerV2, tool_namespace),
                 exposure,
             ));
+            planned_tools.add_with_exposure(AgentMailTool::MyTeam.handler(), exposure);
+            planned_tools.add_with_exposure(AgentMailTool::Write.handler(), exposure);
         } else {
             let agent_type_description =
                 agent_type_description(turn_context, context.default_agent_type_description);

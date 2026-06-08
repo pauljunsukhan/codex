@@ -9,6 +9,7 @@ use crate::session::tests::make_session_and_context;
 use crate::session_prefix::format_subagent_notification_message;
 use crate::thread_manager::thread_store_from_config;
 use crate::tools::context::ToolOutput;
+use crate::tools::handlers::agent_mail::AgentMailTool;
 use crate::tools::handlers::multi_agents_v2::CloseAgentHandler as CloseAgentHandlerV2;
 use crate::tools::handlers::multi_agents_v2::FollowupTaskHandler as FollowupTaskHandlerV2;
 use crate::tools::handlers::multi_agents_v2::ListAgentsHandler as ListAgentsHandlerV2;
@@ -1220,6 +1221,192 @@ async fn multi_agent_v2_spawn_returns_path_and_send_message_accepts_relative_pat
                         && !communication.trigger_turn
             )
     }));
+}
+
+#[tokio::test]
+async fn agent_mail_lists_team_and_writes_to_subagent_handle() {
+    #[derive(Debug, Deserialize)]
+    struct AgentMailTeamResult {
+        main: AgentMailIdentityResult,
+        subagents: Vec<AgentMailIdentityResult>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct AgentMailIdentityResult {
+        handle: String,
+        name: Option<String>,
+        state: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AgentMailReceiptResult {
+        mail_id: String,
+        state: String,
+        to: AgentMailIdentityResult,
+        forward_next: u8,
+        reply_required: Option<bool>,
+    }
+
+    let (mut session, mut turn) = make_session_and_context().await;
+    let manager = thread_manager();
+    let root = manager
+        .start_thread((*turn.config).clone())
+        .await
+        .expect("root thread should start");
+    session.services.agent_control = manager.agent_control();
+    session.thread_id = root.thread_id;
+    let mut config = (*turn.config).clone();
+    config
+        .features
+        .enable(Feature::MultiAgentV2)
+        .expect("test config should allow feature update");
+    set_turn_config(&mut turn, config);
+
+    let session = Arc::new(session);
+    let turn = Arc::new(turn);
+    let spawn_output = SpawnAgentHandlerV2::default()
+        .handle(invocation(
+            session.clone(),
+            turn.clone(),
+            "spawn_agent",
+            function_payload(json!({
+                "message": "inspect this repo",
+                "task_name": "worker"
+            })),
+        ))
+        .await
+        .expect("spawn_agent should succeed");
+    let _ = expect_text_output(spawn_output);
+    let child_thread_id = session
+        .services
+        .agent_control
+        .resolve_agent_reference(session.thread_id, &turn.session_source, "worker")
+        .await
+        .expect("worker path should resolve");
+
+    let my_team_output = AgentMailTool::MyTeam
+        .handler()
+        .handle(invocation(
+            session.clone(),
+            turn.clone(),
+            "my_team",
+            function_payload(json!({})),
+        ))
+        .await
+        .expect("my_team should succeed");
+    let (content, success) = expect_text_output(my_team_output);
+    let team: AgentMailTeamResult =
+        serde_json::from_str(&content).expect("my_team result should be json");
+    assert_eq!(success, Some(true));
+    assert_eq!(team.main.handle, "main");
+    assert_eq!(team.main.name.as_deref(), Some("/root"));
+    assert_eq!(team.main.state, "open");
+    assert_eq!(team.subagents.len(), 1);
+    assert_eq!(team.subagents[0].handle, "subagent:1");
+    assert_eq!(team.subagents[0].name.as_deref(), Some("/root/worker"));
+    assert_eq!(team.subagents[0].state, "open");
+
+    let write_output = AgentMailTool::Write
+        .handler()
+        .handle(invocation(
+            session.clone(),
+            turn.clone(),
+            "write",
+            function_payload(json!({
+                "to": "subagent:1",
+                "body": "please inspect the failing test",
+                "interrupt": true,
+                "forwardNext": 0,
+                "requireReply": true
+            })),
+        ))
+        .await
+        .expect("write should succeed");
+    let (content, success) = expect_text_output(write_output);
+    let receipt: AgentMailReceiptResult =
+        serde_json::from_str(&content).expect("write result should be json");
+    assert_eq!(success, Some(true));
+    assert_eq!(receipt.state, "queued");
+    assert_eq!(receipt.to.handle, "subagent:1");
+    assert_eq!(receipt.to.name.as_deref(), Some("/root/worker"));
+    assert_eq!(receipt.forward_next, 0);
+    assert_eq!(receipt.reply_required, Some(true));
+
+    let ops = manager.captured_ops();
+    let mail_communication = ops
+        .iter()
+        .filter_map(|(id, op)| {
+            let Op::InterAgentCommunication { communication } = op else {
+                return None;
+            };
+            let encrypted_content = communication.encrypted_content.as_deref()?;
+            (*id == child_thread_id && encrypted_content.contains(&receipt.mail_id))
+                .then_some(communication)
+        })
+        .next()
+        .expect("Agent Mail write should send encrypted inter-agent communication");
+    assert_eq!(mail_communication.author, AgentPath::root());
+    assert_eq!(mail_communication.recipient.as_str(), "/root/worker");
+    assert!(mail_communication.other_recipients.is_empty());
+    assert!(mail_communication.content.is_empty());
+    assert!(mail_communication.trigger_turn);
+    let envelope: serde_json::Value = serde_json::from_str(
+        mail_communication
+            .encrypted_content
+            .as_deref()
+            .expect("mail should use encrypted content"),
+    )
+    .expect("mail envelope should be json");
+    assert_eq!(envelope["type"], "mail");
+    assert_eq!(envelope["version"], 1);
+    assert_eq!(envelope["mailId"], receipt.mail_id);
+    assert_eq!(envelope["from"]["handle"], "main");
+    assert_eq!(envelope["to"]["handle"], "subagent:1");
+    assert_eq!(envelope["body"], "please inspect the failing test");
+    assert_eq!(envelope["interrupt"], true);
+    assert_eq!(envelope["forwardNext"], 0);
+    assert_eq!(envelope["requireReply"], true);
+}
+
+#[tokio::test]
+async fn agent_mail_write_rejects_raw_thread_id_targets() {
+    let (mut session, mut turn) = make_session_and_context().await;
+    let manager = thread_manager();
+    let root = manager
+        .start_thread((*turn.config).clone())
+        .await
+        .expect("root thread should start");
+    session.services.agent_control = manager.agent_control();
+    session.thread_id = root.thread_id;
+    let mut config = (*turn.config).clone();
+    config
+        .features
+        .enable(Feature::MultiAgentV2)
+        .expect("test config should allow feature update");
+    set_turn_config(&mut turn, config);
+
+    let err = AgentMailTool::Write
+        .handler()
+        .handle(invocation(
+            Arc::new(session),
+            Arc::new(turn),
+            "write",
+            function_payload(json!({
+                "to": root.thread_id.to_string(),
+                "body": "hello"
+            })),
+        ))
+        .await
+        .err()
+        .expect("raw thread ids should be rejected");
+    assert_eq!(
+        err,
+        FunctionCallError::RespondToModel(
+            "agent_mail.write targets must use Agent Mail handles from agent_mail.my_team"
+                .to_string()
+        )
+    );
 }
 
 #[tokio::test]

@@ -963,6 +963,7 @@ async fn multi_agent_feature_selects_one_agent_tool_family() {
         "followup_task",
         "assign_task",
         "list_agents",
+        "agent_mail",
     ]);
     assert_eq!(
         v1.namespace_function_names(MULTI_AGENT_V1_NAMESPACE),
@@ -1013,8 +1014,16 @@ async fn multi_agent_feature_selects_one_agent_tool_family() {
         "wait_agent",
         "close_agent",
         "list_agents",
+        "agent_mail",
     ]);
     v2.assert_visible_lacks(&["send_input", "resume_agent", "assign_task"]);
+    assert_eq!(
+        v2.namespace_function_names("agent_mail"),
+        &["my_team".to_string(), "write".to_string()]
+    );
+    let agent_mail_my_team = ToolName::namespaced("agent_mail", "my_team").to_string();
+    let agent_mail_write = ToolName::namespaced("agent_mail", "write").to_string();
+    v2.assert_registered_contains(&[agent_mail_my_team.as_str(), agent_mail_write.as_str()]);
     let spawn_agent_description = match v2.visible_spec("spawn_agent") {
         ToolSpec::Function(tool) => tool.description.as_str(),
         other => panic!("expected spawn_agent function spec, got {other:?}"),
@@ -1035,9 +1044,19 @@ async fn multi_agent_feature_selects_one_agent_tool_family() {
         });
     })
     .await;
-    direct_model_only.assert_visible_contains(&["spawn_agent", "send_message", "wait_agent"]);
+    direct_model_only.assert_visible_contains(&[
+        "spawn_agent",
+        "send_message",
+        "wait_agent",
+        "agent_mail",
+    ]);
     assert_eq!(
         direct_model_only.exposure("spawn_agent"),
+        ToolExposure::DirectModelOnly
+    );
+    let agent_mail_write = ToolName::namespaced("agent_mail", "write").to_string();
+    assert_eq!(
+        direct_model_only.exposure(&agent_mail_write),
         ToolExposure::DirectModelOnly
     );
 }
@@ -1135,6 +1154,7 @@ async fn multi_agent_v2_can_use_configured_tool_namespace() {
     .await;
 
     namespaced.assert_visible_contains(&["agents"]);
+    namespaced.assert_visible_contains(&["agent_mail"]);
     namespaced.assert_visible_lacks(&["assign_task"]);
     assert!(
         !namespaced
@@ -1228,6 +1248,7 @@ async fn code_mode_only_can_expose_namespaced_multi_agent_v2_as_normal_tools() {
             "exec",
             "wait",
             "agents",
+            "agent_mail",
             // Hosted Responses tools.
             "web_search",
         ]
@@ -1319,6 +1340,7 @@ async fn hosted_tools_follow_provider_auth_model_and_config_gates() {
             "wait_agent",
             "close_agent",
             "list_agents",
+            "agent_mail",
             // Hosted Responses tools.
             "web_search",
             "image_generation",

@@ -1,5 +1,6 @@
 pub(crate) mod agent_jobs;
 pub(crate) mod agent_jobs_spec;
+pub(crate) mod agent_mail;
 pub(crate) mod apply_patch;
 pub(crate) mod apply_patch_spec;
 mod dynamic;
